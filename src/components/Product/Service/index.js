@@ -3,6 +3,8 @@ const Staff = require('../../Staff/Model/index');
 const StockHistory = require('../Model/stockHistory');
 const Product = require('../Model/index');
 const ProductCategory = require('../../ProductCategory/Model/index');
+const Cart = require('../../Cart/Model');
+const { calculateCustomerSellingPrice } = require('../../Cart/Service');
 const EcommerceOrder = require('../../EcommerceOrder/Model/index');
 const SBAccount = require('../../SBAccount/Model/index');
 const Branch = require('../../Branch/Model/index');
@@ -352,80 +354,98 @@ const getCurrentPriceForOrderItem = (product, orderItem) => {
   return variation ? Number(variation.price || 0) : null;
 };
 
-const syncUnpaidOrderPricesForProduct = async (product) => {
-  const orders = await EcommerceOrder.find({
-    paymentStatus: { $ne: 'paid' },
-    'items.productId': product._id.toString()
+const isProtectedItem = (item) => item && (
+  Number(item.paidAmount || 0) > 0 ||
+  ['partial', 'paid'].includes(item.paymentStatus) ||
+  ['delivered', 'completed', 'cancelled'].includes(item.fulfillmentStatus)
+);
+
+const isClosed = (record) => record && (
+  ['sold', 'cancelled', 'shipped', 'completed', 'delivered'].includes(record.status)
+);
+
+const sumItems = (items, field) => Math.round(
+  items.reduce((sum, item) => sum + Number(item[field] || 0), 0) * 100
+) / 100;
+
+const linkedItem = (record, item, index) => {
+  if (!record) return null;
+  const byId = item._id && record.items.find(other => String(other._id) === String(item._id));
+  if (byId) return byId;
+  const matches = other => other && String(other.productId) === String(item.productId) &&
+    String(other.variationId || '') === String(item.variationId || '');
+  // Staff can append another unit of the same product before the order is refreshed.
+  if (matches(record.items[index])) return record.items[index];
+  return null;
+};
+
+const repriceItems = (record, counterpart, previous, product, cart = false) => {
+  let changed = false;
+  record.items.forEach((item, index) => {
+    if (String(item.productId) !== String(product._id) || isProtectedItem(item)) return;
+    const linked = linkedItem(counterpart, item, index);
+    if (isProtectedItem(linked) || (linked && counterpart.paymentStatus === 'paid')) return;
+
+    const base = getCurrentPriceForOrderItem(product, item);
+    if (base === null || base === getCurrentPriceForOrderItem(previous, item)) return;
+    const price = calculateCustomerSellingPrice(base);
+    const subtotal = Math.round(price * Number(item.quantity || 1) * 100) / 100;
+    if (item.price === price && item.subtotal === subtotal) return;
+    item.price = price;
+    item.subtotal = subtotal;
+    if (!cart) {
+      const cost = Number(item.costSubtotal || 0);
+      item.profitAmount = cost > 0 ? Math.max(0, Math.round((subtotal - cost) * 100) / 100) : 0;
+    }
+    changed = true;
   });
+  return changed;
+};
 
-  let updatedOrdersCount = 0;
+const syncUnpaidOrderPricesForProduct = async (previous, product, session) => {
+  // Avoid touching manually priced items when only the product description or stock changed.
+  const priceChanged = product.hasVariations
+    ? product.variations.some(v => getCurrentPriceForOrderItem(previous, {
+        variationId: v._id, variationName: v.name, selectedOptions: v.optionValues
+      }) !== Number(v.price))
+    : previous.hasVariations || Number(previous.price) !== Number(product.price);
+  if (!priceChanged) return;
 
-  for (const order of orders) {
-    let orderChanged = false;
+  const filter = { 'items.productId': String(product._id) };
+  const accounts = await SBAccount.find(filter).session(session);
+  const accountByNumber = new Map(accounts.map(account => [account.SBAccountNumber, account]));
+  const orders = await EcommerceOrder.find({
+    $or: [filter, { SBAccountNumber: { $in: [...accountByNumber.keys()] } }]
+  }).session(session);
+  const orderByNumber = new Map(orders.filter(o => o.SBAccountNumber).map(o => [o.SBAccountNumber, o]));
 
-    order.items.forEach((item) => {
-      if (item.productId !== product._id.toString()) {
-        return;
-      }
-
-      const currentPrice = getCurrentPriceForOrderItem(product, item);
-      if (currentPrice === null || Number(item.price || 0) === currentPrice) {
-        return;
-      }
-
-      item.price = currentPrice;
-      item.subtotal = currentPrice * Number(item.quantity || 1);
-      orderChanged = true;
-    });
-
-    if (!orderChanged) {
-      continue;
-    }
-
-    const nextTotalAmount = order.items.reduce(
-      (sum, item) => sum + Number(item.subtotal || 0),
-      0
-    );
-    const totalPaid = Number(order.installmentPlan?.totalPaid || 0);
-    const nextRemainingBalance = Math.max(0, nextTotalAmount - totalPaid);
-
-    order.totalAmount = nextTotalAmount;
-
-    if (order.installmentPlan) {
-      order.installmentPlan.remainingBalance = nextRemainingBalance;
-      order.installmentPlan.amountPerPeriod = 0;
-      order.installmentPlan.duration = 0;
-      order.installmentPlan.frequency = 'flexible';
-      order.installmentPlan.nextPaymentDate = null;
-    }
-
-    if (nextRemainingBalance === 0) {
-      order.paymentStatus = 'paid';
-      order.status = 'paid';
-    } else {
-      order.paymentStatus = totalPaid > 0 ? 'partial' : 'unpaid';
-      if (order.status === 'paid' || order.status === 'partially_paid') {
-        order.status = totalPaid > 0 ? 'partially_paid' : 'pending';
-      }
-    }
-
-    if (order.SBAccountNumber) {
-      await SBAccount.findOneAndUpdate(
-        { SBAccountNumber: order.SBAccountNumber },
-        {
-          $set: {
-            sellingPrice: nextTotalAmount,
-            status: nextRemainingBalance === 0 ? 'sold' : 'booked'
-          }
-        }
-      );
-    }
-
-    await order.save();
-    updatedOrdersCount += 1;
+  for (const account of accounts) {
+    const order = orderByNumber.get(account.SBAccountNumber);
+    if (isClosed(account) || isClosed(order)) continue;
+    if (!repriceItems(account, order, previous, product)) continue;
+    account.sellingPrice = sumItems(account.items, 'subtotal');
+    account.profit = sumItems(account.items, 'profitAmount');
+    await account.save({ session });
   }
 
-  return updatedOrdersCount;
+  for (const order of orders) {
+    const account = accountByNumber.get(order.SBAccountNumber);
+    if (isClosed(order) || isClosed(account) || order.paymentStatus === 'paid') continue;
+    if (!repriceItems(order, account, previous, product)) continue;
+    order.totalAmount = sumItems(order.items, 'subtotal');
+    if (order.installmentPlan) {
+      const paid = Number(order.installmentPlan.totalPaid || 0);
+      order.installmentPlan.remainingBalance = Math.max(0, order.totalAmount - paid);
+    }
+    await order.save({ session });
+  }
+
+  const carts = await Cart.find(filter).session(session);
+  for (const cart of carts) {
+    if (!repriceItems(cart, null, previous, product, true)) continue;
+    cart.totalAmount = sumItems(cart.items, 'subtotal');
+    await cart.save({ session });
+  }
 };
 
 const validateCategoryAndSubcategory = async (productData, existingProduct = null) => {
@@ -552,43 +572,63 @@ const getProductsByCategory = async (categoryId) => {
   return await applyBranchStockToProducts(products);
 };
 
+const setProductAvailability = async (productId, isActive) => {
+  const product = await Product.findByIdAndUpdate(productId, { $set: { isActive } }, { new: true });
+  if (!product) throw new Error('Product not found');
+  return product;
+};
+
 const updateProduct = async (productId, updateData) => {
+  if (Object.keys(updateData).length === 1 && updateData.isActive !== undefined) {
+    return applyBranchStockToProduct(await setProductAvailability(productId, parseBoolean(updateData.isActive)));
+  }
   updateData = normalizeProductData(updateData);
-  const existingProduct = await Product.findById(productId);
-  if (!existingProduct) {
-    throw new Error('Product not found');
-  }
+  const syncedProduct = await mongoose.connection.transaction(async (session) => {
+    const existingProduct = await Product.findById(productId).session(session);
+    if (!existingProduct) throw new Error('Product not found');
 
-  updateData = validateProductPricing(updateData, existingProduct);
-  updateData = removeStockFields(updateData);
-  if (updateData.categoryId || Object.prototype.hasOwnProperty.call(updateData, 'subCategoryId')) {
-    await validateCategoryAndSubcategory(updateData, existingProduct);
-  }
+    const changes = removeStockFields(validateProductPricing(updateData, existingProduct));
+    if (changes.categoryId || Object.prototype.hasOwnProperty.call(changes, 'subCategoryId')) {
+      await validateCategoryAndSubcategory(changes, existingProduct);
+    }
 
-  const product = await Product.findByIdAndUpdate(
-    productId,
-    { $set: updateData },
-    { new: true }
-  );
-  if (!product) {
-    throw new Error('Product not found');
-  }
-  await recalculateProductStock(productId);
-  const syncedProduct = await Product.findById(productId);
-  await syncUnpaidOrderPricesForProduct(syncedProduct);
+    await Product.findByIdAndUpdate(productId, { $set: changes }, { session });
+    const product = await recalculateProductStock(productId, session);
+    await syncUnpaidOrderPricesForProduct(existingProduct, product, session);
+    return product;
+  });
   return await applyBranchStockToProduct(syncedProduct);
 };
 
-const deleteProduct = async (productId) => {
-  const product = await Product.findByIdAndUpdate(
-    productId,
-    { $set: { isActive: false } },
-    { new: true }
-  );
-  if (!product) {
-    throw new Error('Product not found');
+const getDeactivationImpact = async productId => {
+  const filter = { 'items.productId': productId };
+  const fields = 'customerId SBAccountNumber status items.productId items.fulfillmentStatus items.subtotal items.paidAmount';
+  const accounts = await SBAccount.find(filter).select(fields).lean();
+  const numbers = new Set(accounts.map(a => a.SBAccountNumber));
+  const orders = await EcommerceOrder.find(filter).select(fields).lean();
+  const customers = new Set();
+  const paidCustomers = new Set();
+  let paidAmount = 0;
+  let requests = 0;
+  // Linked orders mirror SB items. Count each customer selection once.
+  for (const record of [...accounts, ...orders.filter(o => !numbers.has(o.SBAccountNumber))]) {
+    if (['cancelled', 'sold', 'completed', 'delivered'].includes(record.status)) continue;
+    for (const item of record.items) {
+      if (String(item.productId) !== productId || ['delivered', 'completed'].includes(item.fulfillmentStatus)) continue;
+      customers.add(record.customerId);
+      if (item.paidAmount > 0) {
+        paidCustomers.add(record.customerId);
+        paidAmount += item.paidAmount;
+        if (item.paidAmount >= item.subtotal) requests++;
+      }
+    }
   }
-  return { message: 'Product deleted successfully' };
+  return { customers: customers.size, paidCustomers: paidCustomers.size, requests, paidAmount };
+};
+
+const deleteProduct = async (productId) => {
+  await setProductAvailability(productId, false);
+  return { message: 'Product marked out of market' };
 };
 
 const updateBranchStock = async (productId, branchId, staffId, items, reason = 'Manual adjustment') => {
@@ -698,6 +738,7 @@ module.exports = {
   getProductById,
   getProductsByCategory,
   updateProduct,
+  getDeactivationImpact,
   deleteProduct,
   updateProductStock,
   updateBranchStock,

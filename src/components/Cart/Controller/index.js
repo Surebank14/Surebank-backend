@@ -1,4 +1,10 @@
 const CartService = require('../Service/index');
+const { withProductAvailability } = require('../../Product/Service/availability');
+
+const cartView = async cart => {
+  const [view] = await withProductAvailability([cart]);
+  return view;
+};
 
 const getCart = async (req, res) => {
   try {
@@ -13,7 +19,7 @@ const getCart = async (req, res) => {
     }
 
     const cart = await CartService.getCart(identifier);
-    res.status(200).json(cart);
+    res.status(200).json(await cartView(cart));
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -36,7 +42,7 @@ const addToCart = async (req, res) => {
 
     res.status(200).json({
       message: 'Item added to cart',
-      cart
+      cart: await cartView(cart)
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -60,7 +66,7 @@ const updateCartItem = async (req, res) => {
 
     res.status(200).json({
       message: 'Cart updated',
-      cart
+      cart: await cartView(cart)
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -86,7 +92,7 @@ const removeFromCart = async (req, res) => {
 
     res.status(200).json({
       message: 'Item removed from cart',
-      cart
+      cart: await cartView(cart)
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -110,7 +116,7 @@ const clearCart = async (req, res) => {
 
     res.status(200).json({
       message: 'Cart cleared',
-      cart
+      cart: await cartView(cart)
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -132,7 +138,7 @@ const mergeCart = async (req, res) => {
 
     res.status(200).json({
       message: 'Cart merged successfully',
-      cart
+      cart: await cartView(cart)
     });
   } catch (error) {
     res.status(500).json({ message: error.message });
