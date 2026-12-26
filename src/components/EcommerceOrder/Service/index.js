@@ -1,3 +1,4 @@
+const { getOutOfMarketProductIds, withProductAvailability, assertProductsAvailable } = require('../../Product/Service/availability');
 const EcommerceOrder = require('../Model/index');
 const Cart = require('../../Cart/Model/index');
 const CartService = require('../../Cart/Service/index');
@@ -286,23 +287,36 @@ const attachOrderItemFinancialSummary = (order, options = {}) => {
         paymentSummary.netPaid
     );
     const currentWalletBalance = Math.max(0, statementBalance);
-    const remainingBalance = Math.max(0, outstandingItemsSubtotal - currentWalletBalance);
+    // Available wallet funds are not payments against individual SB products.
+    const itemBased = order.accountMode === 'multi_item' && items.length > 0;
+    const remainingBalance = itemBased
+      ? outstandingItemsSubtotal
+      : Math.max(0, outstandingItemsSubtotal - currentWalletBalance);
+    const paidTotal = itemBased
+      ? deliveredItemsSubtotal + activeItemsSubtotal - outstandingItemsSubtotal
+      : currentWalletBalance;
+    if (itemBased && !['delivered', 'completed', 'shipped', 'cancelled'].includes(order.status)) {
+      order.paymentStatus = remainingBalance <= 0 ? 'paid' : paidTotal > 0 ? 'partial' : 'unpaid';
+      if (remainingBalance <= 0) order.status = 'paid';
+      else if (paidTotal > 0) order.status = 'partially_paid';
+      else if (['paid', 'partially_paid'].includes(order.status)) order.status = 'pending';
+    }
 
     order.installmentPlan = {
       ...order.installmentPlan,
       payments,
-      totalPaid: currentWalletBalance,
+      totalPaid: paidTotal,
       walletBalance: currentWalletBalance,
       grossPaid: paymentSummary.grossPaid,
       debitTotal: paymentSummary.debitTotal,
       remainingBalance,
-      creditBalance: Math.max(0, currentWalletBalance - outstandingItemsSubtotal)
+      creditBalance: itemBased ? 0 : Math.max(0, currentWalletBalance - outstandingItemsSubtotal)
     };
 
     order.customerStatement = {
       title: 'Customer Statement of Account',
       walletBalance: currentWalletBalance,
-      paidTotal: currentWalletBalance,
+      paidTotal,
       totalDeposits: paymentSummary.grossPaid,
       totalProductPayments: paymentSummary.debitTotal,
       remainingBalance,
@@ -373,6 +387,7 @@ const mergeOrderPaymentRecordsWithSBDeposits = async (plainOrder) => {
   if (!sbAccount) {
     return plainOrder;
   }
+  plainOrder.accountMode = sbAccount.accountMode;
   const walletAccount = await getCustomerWalletAccount(plainOrder);
 
   const walletPayments = await getSBOrderWalletStatementRecords(walletAccount._id);
@@ -389,6 +404,8 @@ const mergeOrderPaymentRecordsWithSBDeposits = async (plainOrder) => {
     payments: mergedPayments
   };
   attachOrderItemFinancialSummary(plainOrder, { walletBalance: Number(walletAccount.availableBalance || 0) });
+
+  if (plainOrder.accountMode === 'multi_item') return plainOrder;
 
   if (plainOrder.installmentPlan.remainingBalance <= 0) {
     plainOrder.paymentStatus = 'paid';
@@ -410,8 +427,7 @@ async function normalizeMultiItemOrderPayments(plainOrder) {
     return plainOrder;
   }
 
-  const sbAccount = await SBAccount.findOne({ SBAccountNumber: plainOrder.SBAccountNumber }).select('accountMode').lean();
-  if (sbAccount?.accountMode !== 'multi_item') {
+  if (plainOrder.accountMode !== 'multi_item') {
     return plainOrder;
   }
 
@@ -580,7 +596,8 @@ const buildOrderFromSBAccount = async (sbAccount) => {
   } else {
     attachOrderItemFinancialSummary(order, { walletBalance: totalPaid });
   }
-  return order;
+  const [decorated] = await withProductAvailability([order]);
+  return decorated;
 };
 
 const calculateInstallmentPlan = (totalAmount, frequency, duration) => {
@@ -636,29 +653,6 @@ const getSelectedOptions = (variation) => {
     : variation.optionValues;
 };
 
-const getOutOfMarketProductIds = async (items = []) => {
-  const productIds = [...new Set(
-    items
-      .map((item) => item.productId?.toString())
-      .filter(Boolean)
-  )];
-
-  if (productIds.length === 0) {
-    return new Set();
-  }
-
-  const products = await Product.find({ _id: { $in: productIds } })
-    .select('_id isActive')
-    .lean();
-  const activeProductIds = new Set(
-    products
-      .filter((product) => product.isActive !== false)
-      .map((product) => product._id.toString())
-  );
-
-  return new Set(productIds.filter((productId) => !activeProductIds.has(productId)));
-};
-
 const decorateOrderProductAvailability = async (order) => {
   if (!order || order.isBackofficeSBAccount || order.source === 'backoffice_sb_account') {
     return order;
@@ -667,14 +661,9 @@ const decorateOrderProductAvailability = async (order) => {
   const plainOrder = typeof order.toObject === 'function' ? order.toObject() : { ...order };
   await mergeOrderPaymentRecordsWithSBDeposits(plainOrder);
   await normalizeMultiItemOrderPayments(plainOrder);
-  const outOfMarketProductIds = await getOutOfMarketProductIds(plainOrder.items || []);
-  const orderIsCompleted = plainOrder.paymentStatus === 'paid' && plainOrder.status === 'completed';
-
-  plainOrder.items = (plainOrder.items || []).map((item) => ({
-    ...item,
-    addedAt: resolveOrderItemAddedAt(item, plainOrder.createdAt),
-    isOutOfMarket: outOfMarketProductIds.has(item.productId?.toString()),
-    requiresReplacement: outOfMarketProductIds.has(item.productId?.toString()) && !orderIsCompleted
+  const [decorated] = await withProductAvailability([plainOrder]);
+  plainOrder.items = decorated.items.map(item => ({
+    ...item, addedAt: resolveOrderItemAddedAt(item, plainOrder.createdAt)
   }));
   attachOrderItemFinancialSummary(plainOrder);
 
@@ -2040,17 +2029,12 @@ const replaceSBAccountOrderItem = async ({
     sbAccount.status = 'booked';
   }
 
-  const autoPayment = await payReplacementItemFromWalletIfFullyFunded(orderLike, sbAccount.items[itemIndex], actor);
-  if (autoPayment.paid) {
-    sbAccount.items[itemIndex].paidAmount = Number(sbAccount.items[itemIndex].subtotal || 0);
-  }
-
   const savedSBAccount = await sbAccount.save();
   const responseOrder = await buildOrderFromSBAccount(savedSBAccount);
   responseOrder.productChangePayment = {
     reversedAmount,
-    paidAmount: autoPayment.paid ? autoPayment.amount : 0,
-    paymentStatus: autoPayment.paid ? 'paid' : 'unpaid'
+    paidAmount: 0,
+    paymentStatus: 'unpaid'
   };
   return responseOrder;
 };
@@ -2104,10 +2088,9 @@ const replaceInstallmentOrderItem = async ({
   });
   const actor = actorId || customerId?.toString() || order.customerId?.toString() || 'ECOMMERCE_SYSTEM';
   const reversedAmount = await reverseChangedOrderItemPayment(order, existingItem, actor);
-  const autoPayment = await payReplacementItemFromWalletIfFullyFunded(order, replacementItem, actor);
   replacementItem.addedAt = existingItem.addedAt || order.createdAt || new Date();
-  replacementItem.paidAmount = autoPayment.paid ? Number(replacementItem.subtotal || 0) : 0;
-  replacementItem.paymentStatus = autoPayment.paid ? 'paid' : 'unpaid';
+  replacementItem.paidAmount = 0;
+  replacementItem.paymentStatus = 'unpaid';
   replacementItem.fulfillmentStatus = 'pending';
 
   order.items.set(itemIndex, replacementItem);
@@ -2133,7 +2116,11 @@ const replaceInstallmentOrderItem = async ({
     order.status = 'paid';
   } else {
     order.paymentStatus = totalPaid > 0 ? 'partial' : 'unpaid';
-    order.status = totalPaid > 0 ? 'partially_paid' : order.status;
+    if (totalPaid > 0) {
+      order.status = 'partially_paid';
+    } else if (['paid', 'partially_paid'].includes(order.status)) {
+      order.status = 'pending';
+    }
   }
 
   const savedOrder = await order.save();
@@ -2141,8 +2128,8 @@ const replaceInstallmentOrderItem = async ({
   await creditReferralIfOrderPaid(savedOrder);
   savedOrder.productChangePayment = {
     reversedAmount,
-    paidAmount: autoPayment.paid ? autoPayment.amount : 0,
-    paymentStatus: autoPayment.paid ? 'paid' : 'unpaid'
+    paidAmount: 0,
+    paymentStatus: 'unpaid'
   };
   return savedOrder;
 };
@@ -2368,6 +2355,9 @@ const updateOrderStatus = async (orderId, status, staff) => {
     throw new Error('Only fully paid orders can be marked completed');
   }
 
+  if (['shipped', 'delivered', 'completed'].includes(status)) {
+    await assertProductsAvailable(order.items);
+  }
   const previousStatus = order.status;
 
   // If changing to 'delivered' or 'completed', reduce stock
@@ -2430,6 +2420,7 @@ const updateOrderItemFulfillment = async (orderId, itemId, status, staff) => {
     throw new Error('This item has already been completed');
   }
 
+  await assertProductsAvailable([item]);
   const previousStatus = item.fulfillmentStatus || 'pending';
   if (status === 'delivered' && !['delivered', 'completed'].includes(previousStatus)) {
     await decreaseStockThenSettleOrderItem(order, item, staff);
@@ -2944,27 +2935,6 @@ const reverseChangedOrderItemPayment = async (order, item, actor) => {
   return paidAmount;
 };
 
-const payReplacementItemFromWalletIfFullyFunded = async (order, item, actor) => {
-  const amount = Math.max(0, Number(item?.subtotal || item?.price || 0));
-  if (amount <= 0) {
-    return { paid: false, amount: 0 };
-  }
-
-  const walletAccount = await getCustomerWalletAccount(order);
-  if (Number(walletAccount.availableBalance || 0) < amount) {
-    return { paid: false, amount: 0 };
-  }
-
-  const transactionRef = `ITEM_REPLACEMENT_PAYMENT_${order.orderNumber}_${item._id || item.productId}_${Date.now()}`;
-  await debitWalletForOrderPayment(order, amount, transactionRef, {
-    createdBy: actor,
-    productName: item.productName,
-  });
-  await creditSBAccountWithoutLedgerImpact(order, amount, transactionRef, actor);
-
-  return { paid: true, amount };
-};
-
 const getOrderFulfillmentBranchId = (order, staff) => {
   if (staff?.role === 'Manager' && staff.branchId) {
     return staff.branchId.toString();
@@ -3263,6 +3233,7 @@ const payOrderItemFromWallet = async ({ orderNumber, customerId, itemId }) => {
     throw new Error('This product has already been collected or delivered');
   }
 
+  await assertProductsAvailable([item]);
   const subtotal = Number(item.subtotal || 0);
   const paidAmount = Math.min(subtotal, Math.max(0, Number(item.paidAmount || 0)));
   const amountDue = Math.max(0, subtotal - paidAmount);
@@ -3787,6 +3758,7 @@ const payoffRemainingBalanceFromWallet = async (orderNumber, customerId) => {
       throw new Error('Order not found');
     }
 
+    await assertProductsAvailable(sbAccount.items || []);
     const payments = await getSBAccountPaymentRecords(sbAccount._id);
     const totalPaid = getSBAccountPaidAmountFromRecords(payments);
     const remainingBalance = Math.max(0, Number(sbAccount.sellingPrice || 0) - totalPaid);
@@ -3807,6 +3779,7 @@ const payoffRemainingBalanceFromWallet = async (orderNumber, customerId) => {
     return result.order;
   }
 
+  await assertProductsAvailable(order.items);
   if (order.paymentType !== 'installment' || !order.installmentPlan) {
     throw new Error('Only pay-small-small orders can be paid off from wallet');
   }

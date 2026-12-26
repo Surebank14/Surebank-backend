@@ -155,7 +155,7 @@ const updateCartItem = async (identifier, productId, quantity, skipStockCheck = 
     cart.items.splice(itemIndex, 1);
   } else {
     const product = await Product.findById(productId);
-    if (!product) {
+    if (!product || product.isActive === false) {
       throw new Error('Product not found');
     }
     const variation = getVariationSelection(product, variationId);
@@ -272,7 +272,7 @@ const priceCartItemsForPaymentType = async (items = [], paymentType = 'pay_once'
     const plainItem = typeof item.toObject === 'function' ? item.toObject() : item;
     const product = await Product.findById(plainItem.productId);
 
-    if (!product) {
+    if (!product || product.isActive === false) {
       throw new Error(`${plainItem.productName || 'Product'} is no longer available`);
     }
 

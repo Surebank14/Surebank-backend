@@ -1,3 +1,4 @@
+const { assertProductsAvailable, withProductAvailability } = require('../../Product/Service/availability');
 const mongoose = require('mongoose');
 const Account = require('../../Account/Model');
 const  generateUniqueAccountNumber  = require('../../generateAccountNumber');
@@ -148,6 +149,9 @@ const normalizeSBAccountItems = async (items = [], approvedBy = '', branchId = '
     items.map(async (item) => {
       const quantity = Math.max(1, Number(item.quantity || 1));
       const product = item.productId ? await Product.findById(item.productId) : null;
+      if (item.productId && (!product || product.isActive === false)) {
+        throw new Error('Product is out of market. Select another product.');
+      }
       if (product?.hasVariations && !item.variationId) {
         throw new Error(`Select a variation for ${product.name}`);
       }
@@ -1311,7 +1315,7 @@ const getAccountByAccountNumber = async (accountNumber) => {
             await account.save();
           }
         }
-        return filterClosedLegacySBAccountsForRole(accounts, requesterRole);
+        return withProductAvailability(filterClosedLegacySBAccountsForRole(accounts, requesterRole));
     } catch (error) {
         throw error;
     }
@@ -1613,6 +1617,7 @@ const getAccountByAccountNumber = async (accountNumber) => {
         throw new Error('This item has already been delivered');
       }
 
+      await assertProductsAvailable([item]);
       const itemAmount = Number(item.subtotal || item.price || 0);
       if (itemAmount <= 0) {
         throw new Error('Invalid item amount');
@@ -1751,6 +1756,7 @@ const getAccountByAccountNumber = async (accountNumber) => {
         throw new Error('This item has already been delivered');
       }
 
+      await assertProductsAvailable([item]);
       const itemAmount = Number(item.subtotal || item.price || 0);
       if (itemAmount <= 0) {
         throw new Error('Invalid item amount');

@@ -148,6 +148,16 @@ const updateProduct = async (req, res) => {
   }
 };
 
+const getDeactivationImpact = async (req, res) => {
+  try {
+    const impact = await ProductService.getDeactivationImpact(req.params.id);
+    if (req.staff.role !== 'Admin') delete impact.paidAmount;
+    res.json(impact);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
 const deleteProduct = async (req, res) => {
   try {
     const productId = req.params.id;
@@ -211,6 +221,7 @@ module.exports = {
   getProductById,
   getProductsByCategory,
   updateProduct,
+  getDeactivationImpact,
   deleteProduct,
   updateStock,
   getStockHistory,
