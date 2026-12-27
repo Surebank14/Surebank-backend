@@ -204,36 +204,64 @@ const isValidObjectId = (value) => {
 };
 
 
+// Date filters select wallets by creation date. Balances are current, not historical.
+const walletFilter = (walletType, date, branchId) => ({
+  walletType,
+  createdAt: buildCumulativeCreatedAtQuery(date),
+  ...(branchId ? { branchId } : {})
+});
+
+const balanceGroup = {
+  $group: { _id: null, total: { $sum: '$availableBalance' }, count: { $sum: 1 } }
+};
+
 async function getAllAvailableBalance(date = null, branchId = null) {
-  try {
-    let query = {}; // base query for DSAccount
+  // Older customer accounts have no walletType. MongoDB null also matches missing fields.
+  const filter = walletFilter({ $in: ['free_to_withdraw', null] }, date, branchId);
+  const [summary] = await Account.aggregate([{ $match: filter }, balanceGroup]);
+  return summary?.total ?? 0;
+}
 
-    // Filter by date if provided or default to today
-    const endDate = date ? new Date(date) : new Date();
-    endDate.setHours(23, 59, 59, 999);
-    query.createdAt = buildCumulativeCreatedAtQuery(date);
-
-    // Filter by branchId if provided
-    if (branchId) {
-      query.branchId = branchId;
-    }
-
-    // Aggregate total contribution
-    const result = await Account.aggregate([
-      { $match: query },
-      {
-        $group: {
-          _id: null,
-          availableBalance: { $sum: "$availableBalance" }
-        }
-      }
-    ]);
-
-    return result[0]?.availableBalance || 0;
-  } catch (error) {
-    console.error("Error calculating total DSAccount contribution:", error);
-    throw new Error("Failed to calculate total DSAccount contribution");
+async function getSBWalletBalance(date = null, branchId = null, page = null) {
+  const match = { $match: walletFilter('sb_order_wallet', date, branchId) };
+  if (page === null) {
+    const [summary] = await Account.aggregate([match, balanceGroup]);
+    return { total: summary?.total ?? 0, count: summary?.count ?? 0 };
   }
+
+  const pageSize = 25;
+  const [{ summary, wallets }] = await Account.aggregate([
+    match,
+    { $facet: {
+      summary: [balanceGroup],
+      wallets: [
+        { $sort: { availableBalance: -1, _id: 1 } },
+        { $skip: (page - 1) * pageSize },
+        { $limit: pageSize },
+        { $project: { customerId: 1, accountNumber: 1, availableBalance: 1, branchId: 1 } }
+      ]
+    } }
+  ]);
+  const ids = field => [...new Set(wallets.map(wallet => wallet[field]).filter(isValidObjectId))];
+  const [customers, branches] = await Promise.all([
+    Customer.find({ _id: { $in: ids('customerId') } }).select('firstName lastName').lean(),
+    Branch.find({ _id: { $in: ids('branchId') } }).select('name').lean()
+  ]);
+  const names = new Map(customers.map(c => [String(c._id), formatCustomerName(c)]));
+  const locations = new Map(branches.map(b => [String(b._id), b.name]));
+  return {
+    total: summary[0]?.total ?? 0,
+    count: summary[0]?.count ?? 0,
+    page,
+    pageSize,
+    wallets: wallets.map(wallet => ({
+      _id: wallet._id,
+      customerName: names.get(wallet.customerId) || 'N/A',
+      branchName: locations.get(wallet.branchId) || 'N/A',
+      accountNumber: wallet.accountNumber,
+      availableBalance: wallet.availableBalance
+    }))
+  };
 }
 async function getAllDSAccount(date = null, branchId = null) {
   try {
@@ -2071,6 +2099,7 @@ const getNonPayingSBCustomers = async (period, branchId) => getSBNonPayingCustom
 
   module.exports = {
     getAllAvailableBalance,
+    getSBWalletBalance,
     getAllDSAccount,
     getAllDSAccountWithdrawal,
     getDSAccountWithdrawalReport,

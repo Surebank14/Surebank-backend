@@ -1,10 +1,11 @@
 const express = require('express');
 const router = express.Router();
 const AcountTransactionController = require('../Controller/index');
-const {staffAuth} = require('../../../Middleware/index')
+const {staffAuth, adminOnly} = require('../../../Middleware/index')
 
 // router.post('/', staffAuth, customerController.registerCustomer);
 router.post('/ds',staffAuth, AcountTransactionController.getAllDSAccount);
+router.post('/sbwalletbalance', staffAuth, adminOnly, AcountTransactionController.getSBWalletBalance);
 router.post('/availablebalance',staffAuth, AcountTransactionController.getAllAvailableBalance);
 router.post('/dswithdrawal',staffAuth, AcountTransactionController.getAllDSAccountWithdrawal);
 router.post('/dswithdrawalreport',staffAuth, AcountTransactionController.getDSAccountWithdrawalReport);
