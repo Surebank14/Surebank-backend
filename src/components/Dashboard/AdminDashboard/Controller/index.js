@@ -11,6 +11,20 @@ const bcrypt = require('bcrypt')
             res.status(500).json({ message: error.message });
         }
       }
+      const getSBWalletBalance = async (req, res) => {
+        const { date, branchId, page = null } = req.body || {};
+        if ((branchId != null && typeof branchId !== 'string') ||
+            (page !== null && (!Number.isSafeInteger(page) || page < 1 || page > 1000000))) {
+          return res.status(400).json({ message: 'Invalid branch or page.' });
+        }
+        try {
+          const result = await accountTransactionService.getSBWalletBalance(date, branchId, page);
+          res.json(result);
+        } catch (error) {
+          res.status(500).json({ message: 'Unable to load SB wallet balances.' });
+        }
+      };
+
       const getAllAvailableBalance = async (req, res) => {
         const {date,branchId} = req.body
         try {
@@ -483,6 +497,7 @@ const bcrypt = require('bcrypt')
 
   module.exports = {
     getAllAvailableBalance,
+    getSBWalletBalance,
     getAllDSAccount,
     getAllDSAccountWithdrawal,
     getDSAccountWithdrawalReport,
